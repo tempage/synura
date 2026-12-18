@@ -2877,7 +2877,7 @@ fn render_post_comments_compact(comments: &[Value], hot_threshold: i64, cold_thr
             .filter(|v| !v.trim().is_empty())
             .unwrap_or_else(|| "(anon)".to_string());
         let level = int_from_value(item.get("level")).clamp(0, 6) as usize;
-        let body = summarize_comment_body(item.get("content"));
+        let body = compact_text(&item.get("content").map(value_text).unwrap_or_default(), 180);
         let mut meta = Vec::new();
         if let Some(date) = item
             .get("date")
