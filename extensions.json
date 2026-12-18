@@ -1,7 +1,7 @@
 {
   "name": "Synura Stable Repository",
   "description": "Stable Synura extensions.",
-  "version": 6.1,
+  "version": 6.2,
   "extensions": [
     {
       "name": "youtube",

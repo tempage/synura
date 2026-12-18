@@ -124,7 +124,7 @@
     {
       "name": "clien",
       "description": "m.clien.net",
-      "version": 0.9,
+      "version": 1.0,
       "url": "https://tempage.github.io/synura/extensions/ko_KR/clien.js",
       "api": 0,
       "domain": "m.clien.net",

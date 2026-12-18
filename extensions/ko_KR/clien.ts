@@ -158,7 +158,7 @@ var SITE = {
   "displayName": "클리앙",
   "browserHomeUrl": "https://m.clien.net/service/",
   "browserCookieAuth": false,
-  "minimumHomeBoards": 10,
+  "minimumHomeBoards": 11,
   "defaultCacheTtlMs": 600000,
   "showCacheSnackbarByDefault": true,
   "enableCacheSettings": true,
@@ -175,7 +175,19 @@ var SITE = {
   "boardAddMode": "id_title",
   "hasFullBoardCatalog": false,
   "supportsBoardCatalogSync": true,
-  "defaultVisibleBoardIds": [],
+  "defaultVisibleBoardIds": [
+    "park",
+    "news",
+    "use",
+    "lecture",
+    "useful",
+    "jirum",
+    "sold",
+    "image",
+    "kin",
+    "vibe",
+    "pds"
+  ],
   "defaultShowMediaBoardIds": [
     "image"
   ],
@@ -240,8 +252,16 @@ var SITE = {
       "title": "아무거나질문"
     },
     {
+      "id": "vibe",
+      "title": "자작공방"
+    },
+    {
+      "id": "invite",
+      "title": "초대장 모음"
+    },
+    {
       "id": "pds",
-      "title": "자료실"
+      "title": "(구)자료실"
     }
   ],
   "selectors": {
@@ -324,6 +344,8 @@ var SITE = {
       "[data-role='list-category']"
     ],
     "listImage": [
+      ".made_thumb img",
+      ".list_thumb img",
       ".card_image img",
       ".img_box img",
       "[data-role='card-content'] img",
@@ -466,6 +488,8 @@ var SITE = {
     "sold": "거래",
     "image": "사진",
     "kin": "질문",
+    "vibe": "정보",
+    "invite": "정보",
     "pds": "자료"
   }
 };
@@ -590,6 +614,127 @@ SITE.routeBoardCustom = async function (url, urlInfo, match, force) {
 };
 SITE.routePostCustom = function (url, urlInfo, match, force) {
     return null;
+};
+
+function clienCollectVisibleTexts(root, selectors) {
+    var nodes = allNodes(root, selectors);
+    var out = [];
+    var seen = {};
+    for (var i = 0; i < nodes.length; i++) {
+        var node = nodes[i];
+        if (!node) continue;
+        if (node.hasAttribute && node.hasAttribute("hidden")) continue;
+        var style = attrOf(node, "style");
+        if (/display\s*:\s*none/i.test(style)) continue;
+        var txt = normalizeWhitespace(textOf(node));
+        if (!txt || seen[txt]) continue;
+        seen[txt] = true;
+        out.push(txt);
+    }
+    return out;
+}
+
+function clienExtractMadeProductBlocks(doc, baseUrl) {
+    var block = firstNode(doc, [".made_product"]);
+    if (!block) return [];
+    var rows = allNodes(block, [".made_table"]);
+    var blocks = [];
+    for (var i = 0; i < rows.length; i++) {
+        var row = rows[i];
+        var label = normalizeWhitespace(firstText(row, [".made_title"]));
+        var info = firstNode(row, [".made_info"]);
+        if (!info) continue;
+        if (label === "받는 곳") {
+            var links = allNodes(info, [".made_link"]);
+            if (links.length > 0) {
+                for (var j = 0; j < links.length; j++) {
+                    var lName = normalizeWhitespace(firstText(links[j], [".made_link_name"]));
+                    var aNode = firstNode(links[j], [".outlink a.url", "a[href]"]);
+                    var href = aNode ? ensureAbsoluteUrl(attrOf(aNode, "href"), baseUrl) : "";
+                    var lText = normalizeWhitespace(textOf(aNode)) || href;
+                    var prefix = "받는 곳" + (lName ? " (" + lName + ")" : "") + ": ";
+                    if (href) {
+                        blocks.push({ type: "text", value: prefix });
+                        blocks.push({ type: "link", value: href, text: lText || href });
+                    } else if (lText) {
+                        blocks.push({ type: "text", value: prefix + lText });
+                    }
+                }
+                continue;
+            }
+        }
+        var outlink = firstNode(info, [".outlink a.url", "a[href]"]);
+        var val = normalizeWhitespace(textOf(info));
+        if (!val && !outlink) continue;
+        if (label) {
+            blocks.push({ type: "text", value: label + ": " + val });
+        } else {
+            blocks.push({ type: "text", value: val });
+        }
+        if (outlink) {
+            var oHref = ensureAbsoluteUrl(attrOf(outlink, "href"), baseUrl);
+            var oText = normalizeWhitespace(textOf(outlink)) || oHref;
+            if (oHref && val.indexOf(oText) === -1) {
+                blocks.push({ type: "link", value: oHref, text: oText });
+            }
+        }
+    }
+    return blocks;
+}
+
+function clienExtractInviteBlocks(doc, baseUrl) {
+    var block = firstNode(doc, ["#inviteView", ".invite_item"]);
+    if (!block) return [];
+    var rows = allNodes(block, [".invite_table"]);
+    var blocks = [];
+    for (var i = 0; i < rows.length; i++) {
+        var row = rows[i];
+        var label = normalizeWhitespace(firstText(row, [".invite_title"]));
+        if (label === "받은 사람") continue;
+        var info = firstNode(row, [".invite_info"]);
+        if (!info) continue;
+        var clone = info.cloneNode ? info.cloneNode(true) : info;
+        var noise = allNodes(clone, [".invite_code_actions", ".invite_signal_tip", ".invite_signal_buttons", "button"]);
+        for (var n = 0; n < noise.length; n++) {
+            if (noise[n] && noise[n].remove) noise[n].remove();
+        }
+        var codeNode = firstNode(clone, [".invite_code code", "code"]);
+        var outlink = firstNode(clone, [".outlink a.url", "a[data-invite-open]", "a[href]"]);
+        var val = normalizeWhitespace(textOf(clone));
+        if (!val && !outlink) continue;
+        if (label) {
+            blocks.push({ type: "text", value: label + ": " + val });
+        } else {
+            blocks.push({ type: "text", value: val });
+        }
+        if (codeNode) {
+            var codeText = normalizeWhitespace(textOf(codeNode));
+            if (codeText && (!label || label.indexOf("코드") === -1)) {
+                blocks.push({ type: "text", value: "초대 코드: " + codeText });
+            }
+        }
+        if (outlink) {
+            var href = ensureAbsoluteUrl(attrOf(outlink, "href"), baseUrl);
+            var lText = normalizeWhitespace(textOf(outlink)) || href;
+            if (href) {
+                blocks.push({ type: "link", value: href, text: lText });
+            }
+        }
+    }
+    return blocks;
+}
+
+SITE.filterPostContent = function (content, url, doc, page, match) {
+    var boardId = match && match.board ? match.board.id : "";
+    var extra = [];
+    if (boardId === "vibe" || firstNode(doc, [".made_product"])) {
+        extra = clienExtractMadeProductBlocks(doc, url);
+    } else if (boardId === "invite" || firstNode(doc, ["#inviteView", ".invite_item"])) {
+        extra = clienExtractInviteBlocks(doc, url);
+    }
+    if (!extra || extra.length === 0) return content;
+    var sep = [{ type: "text", value: "---" }];
+    return extra.concat(sep, content || []);
 };
 
 var CLIEN_DATE_FORMAT_CONTEXT = (function () {
@@ -813,7 +958,7 @@ var SYNURA = {
     domain: "m.clien.net",
     name: "clien",
     description: "m.clien.net",
-    version: 0.9,
+    version: 1.0,
     api: 0,
     license: "Apache-2.0",
     bypass: "chrome/android",
@@ -847,6 +992,13 @@ function clienPostLink(link) {
     return post ? "https://" + SYNURA.domain + post[1] : normalized;
 }
 
+function clienCompactBadgeTwoChars(badges) {
+    if (!badges || badges.length === 0) return "";
+    var raw = String(badges[0] || "").trim();
+    if (!raw) return "";
+    return Array.from(raw).slice(0, 2).join("");
+}
+
 function extractListItem(row, baseUrl) {
     var linkSelectors = selectorList("listLink", LIST_LINK_SELECTORS);
     var titleSelectors = selectorList("listTitle", LIST_TITLE_SELECTORS);
@@ -875,6 +1027,15 @@ function extractListItem(row, baseUrl) {
     var likeCount = hideZeroCount(parseCount(firstText(row, likeCountSelectors)));
     var author = firstAuthorText(row, authorSelectors);
     var category = firstText(row, categorySelectors);
+    var madeBadges = clienCollectVisibleTexts(row, [".made_badges .category.made_platform", ".made_badges .category:not(.made_more)"]);
+    if (madeBadges.length > 0) {
+        category = clienCompactBadgeTwoChars(madeBadges);
+    } else {
+        var inviteBadges = clienCollectVisibleTexts(row, [".list_number .category.invite_service", ".list_number .category.invite_meta"]);
+        if (inviteBadges.length > 0) {
+            category = clienCompactBadgeTwoChars(inviteBadges);
+        }
+    }
     var avatarSourceSelectors = avatarSelectors.length > 0 ? avatarSelectors : authorSelectors;
     var avatar = imageUrlFromNode(firstNode(row, avatarSourceSelectors), baseUrl);
     var mediaUrl = imageUrlFromNode(firstNode(row, imageSelectors), baseUrl);
