@@ -354,7 +354,31 @@ SITE.buildNextPageUrl = function (match, currentUrl, nextPage) {
   return "";
 };
 
-SITE.parseBoardItemsCustom = function (doc, baseUrl, match, boardPage) {
+var naverNewsSectionCursorByUrl = {};
+
+function naverNewsExtractSectionCursor(doc, minNextPageNo) {
+  if (!doc || !doc.querySelector) return null;
+  var node = doc.querySelector(".section_latest_article[data-template='SECTION_ARTICLE_LIST']") ||
+    doc.querySelector("[data-template='SECTION_ARTICLE_LIST'][data-cursor]");
+  if (!node) return null;
+  var sid = attrOf(node, "data-sid");
+  var cursor = attrOf(node, "data-cursor");
+  var hasNext = String(attrOf(node, "data-has-next") || "").toLowerCase() === "true";
+  var rawPageNo = parseInt(String(attrOf(node, "data-page-no") || "1"), 10) || 1;
+  var nextPageNo = minNextPageNo ? (rawPageNo >= minNextPageNo ? rawPageNo : minNextPageNo) : (rawPageNo + 1);
+  if (!sid || !cursor || !hasNext) return null;
+  return {
+    sid: sid,
+    sid2: attrOf(node, "data-sid2"),
+    cluid: attrOf(node, "data-cluid"),
+    date: attrOf(node, "data-date"),
+    cursor: cursor,
+    nextPageNo: nextPageNo,
+    hasNext: true
+  };
+}
+
+function naverNewsParseBoardDocument(doc, baseUrl) {
   var hints = {};
   var pressByArticle = {};
   var pressByOffice = {};
@@ -428,6 +452,13 @@ SITE.parseBoardItemsCustom = function (doc, baseUrl, match, boardPage) {
     items.push(item);
   }
   return items;
+}
+
+SITE.parseBoardItemsCustom = function (doc, baseUrl, match, boardPage) {
+  var cursor = naverNewsExtractSectionCursor(doc, 0);
+  if (baseUrl) naverNewsSectionCursorByUrl[baseUrl] = cursor;
+  if (boardPage && boardPage.url) naverNewsSectionCursorByUrl[boardPage.url] = cursor;
+  return naverNewsParseBoardDocument(doc, baseUrl);
 };
 
 var NAVER_NEWS_BROWSER_BUTTON = "웹브라우저에서 보기";
@@ -525,7 +556,8 @@ var naverNewsOriginalBoardRoute = routeBoardWithMatch;
 routeBoardWithMatch = async function (url, urlInfo, match, force) {
   var route = (await naverNewsOriginalBoardRoute(url, urlInfo, match, force));
   if (route && route.viewData && route.context) {
-    route.viewData.styles.pagination = !!(route.context.pendingItems || []).length;
+    route.viewData.styles.pagination = !!((route.context.pendingItems || []).length ||
+      (route.context.sectionCursor && route.context.sectionCursor.hasNext));
   }
   return route;
 };
@@ -721,9 +753,62 @@ SITE.buildBoardUrlFromId = function (boardId) {
   return b ? b.url : "";
 };
 
+function naverNewsHasMoreBoardItems(context) {
+  return !!((context && context.pendingItems && context.pendingItems.length) ||
+    (context && context.sectionCursor && context.sectionCursor.hasNext));
+}
+
+async function naverNewsFetchSectionNextPage(current, seenMap) {
+  var cursor = current && current.sectionCursor;
+  if (!cursor || !cursor.hasNext || !cursor.sid || !cursor.cursor) {
+    return { items: [], cursor: null };
+  }
+  var reqPageNo = cursor.nextPageNo || 2;
+  var url = "https://news.naver.com/section/template/SECTION_ARTICLE_LIST" +
+    "?sid=" + encodeURIComponent(cursor.sid) +
+    "&sid2=" + encodeURIComponent(cursor.sid2 || "") +
+    "&cluid=" + encodeURIComponent(cursor.cluid || "") +
+    "&pageNo=" + encodeURIComponent(String(reqPageNo)) +
+    "&date=" + encodeURIComponent(cursor.date || "") +
+    "&next=" + encodeURIComponent(cursor.cursor);
+  try {
+    var res = (await fetchWithLogging(url, {
+      headers: {
+        "Referer": (current && current.link) || ("https://news.naver.com/section/" + cursor.sid)
+      }
+    }));
+    if (!res || res.status !== 200) return { items: [], cursor: null };
+    var data = res.json ? (await res.json()) : JSON.parse((await res.text()));
+    var html = data && data.renderedComponent && data.renderedComponent.SECTION_ARTICLE_LIST;
+    if (!html) return { items: [], cursor: null };
+    var doc = new DOMParser().parseFromString(html, "text/html");
+    var parsed = naverNewsParseBoardDocument(doc, (current && current.link) || ("https://news.naver.com/section/" + cursor.sid));
+    var added = [];
+    for (var i = 0; i < parsed.length; i++) {
+      var key = naverNewsItemKey(parsed[i].link);
+      if (!key || seenMap[key]) continue;
+      seenMap[key] = true;
+      added.push(parsed[i]);
+    }
+    var nextCursor = naverNewsExtractSectionCursor(doc, reqPageNo + 1);
+    if (!added.length || (nextCursor && nextCursor.cursor === cursor.cursor)) {
+      nextCursor = null;
+    }
+    return { items: added, cursor: nextCursor };
+  } catch (e) {
+    console.log("Naver News section load-more failed: " + e);
+    return { items: [], cursor: null };
+  }
+}
+
 SITE.prepareBoardContext = async function (context, items, match, url) {
+  var cursor = Object.prototype.hasOwnProperty.call(naverNewsSectionCursorByUrl, url)
+    ? naverNewsSectionCursorByUrl[url]
+    : null;
+  delete naverNewsSectionCursorByUrl[url];
+  context.sectionCursor = cursor;
   context.pendingItems = items.splice(NAVER_NEWS_PAGE_SIZE);
-  context.nextUrl = context.pendingItems.length ? url : "";
+  context.nextUrl = naverNewsHasMoreBoardItems(context) ? url : "";
   context.seenLinks = items.map(function (item) { return item.link; });
   (await naverNewsFillListMetadata(items));
   return context;
@@ -801,16 +886,33 @@ SITE.handleViewEvent = async function (viewId, event, state, context) {
   var current = state && state.kind ? state : context || {};
   if (current.kind === "board" && event &&
       (event.eventId === "SCROLL_TO_END" || event.eventId === "APPEND")) {
-    var pending = current.pendingItems || [];
+    var pending = (current.pendingItems || []).slice();
+    var seenMap = {};
+    var prevLinks = current.seenLinks || [];
+    for (var s = 0; s < prevLinks.length; s++) {
+      var prevKey = naverNewsItemKey(prevLinks[s]);
+      if (prevKey) seenMap[prevKey] = true;
+    }
+    for (var q = 0; q < pending.length; q++) {
+      var pendKey = naverNewsItemKey(pending[q].link);
+      if (pendKey) seenMap[pendKey] = true;
+    }
+    var fetchAttempts = 0;
+    while (pending.length < NAVER_NEWS_PAGE_SIZE && current.sectionCursor && current.sectionCursor.hasNext && fetchAttempts < 2) {
+      fetchAttempts++;
+      var fetched = (await naverNewsFetchSectionNextPage(current, seenMap));
+      current.sectionCursor = fetched.cursor;
+      if (fetched.items.length) pending = pending.concat(fetched.items);
+    }
     var nextItems = pending.slice(0, NAVER_NEWS_PAGE_SIZE);
     (await naverNewsFillListMetadata(nextItems));
     current.pendingItems = pending.slice(nextItems.length);
-    current.nextUrl = current.pendingItems.length ? current.link : "";
+    current.nextUrl = naverNewsHasMoreBoardItems(current) ? current.link : "";
     current.page = (current.page || 1) + (nextItems.length ? 1 : 0);
-    current.seenLinks = (current.seenLinks || []).concat(nextItems.map(function (item) { return item.link; }));
+    current.seenLinks = prevLinks.concat(nextItems.map(function (item) { return item.link; }));
     naverNewsConnectBoardState(viewId, current);
     synura.update(viewId, {
-      styles: { pagination: !!current.pendingItems.length },
+      styles: { pagination: naverNewsHasMoreBoardItems(current) },
       models: nextItems.length ? { append: nextItems } : { snackbar: communityMessage("noMorePosts") }
     });
     return true;
