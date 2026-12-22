@@ -199,7 +199,7 @@
     {
       "name": "todayhumor",
       "description": "www.todayhumor.co.kr",
-      "version": 0.2,
+      "version": 0.3,
       "url": "https://tempage.github.io/synura/extensions/ko_KR/todayhumor.js",
       "api": 0,
       "domain": "www.todayhumor.co.kr",
@@ -241,7 +241,7 @@
     {
       "name": "naver_news",
       "description": "news.naver.com",
-      "version": 0.2,
+      "version": 0.3,
       "url": "https://tempage.github.io/synura/extensions/ko_KR/naver_news.js",
       "api": 0,
       "domain": "news.naver.com",
