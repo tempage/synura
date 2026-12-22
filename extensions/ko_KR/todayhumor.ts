@@ -93,7 +93,7 @@ var SYNURA = {
   name: "todayhumor",
   author: "Synura Team",
   description: "www.todayhumor.co.kr",
-  version: 0.2,
+  version: 0.3,
   api: 0,
   license: "Apache-2.0",
   bypass: "chrome/android",
@@ -140,8 +140,8 @@ SITE.preparePostContext = function (context, match, url, doc) {
 
 // The date and view count are label-only rows, with no selectable value element.
 var todayhumorOriginalPostRoute = routePostWithMatch;
-routePostWithMatch = function (url, urlInfo, match, force) {
-  var route = todayhumorOriginalPostRoute(url, urlInfo, match, force);
+routePostWithMatch = async function (url, urlInfo, match, force) {
+  var route = (await todayhumorOriginalPostRoute(url, urlInfo, match, force));
   var metadata = route && route.context && route.context.todayhumorMetadata;
   if (metadata && route.viewData && route.viewData.models) {
     var fields = ["author", "date", "viewCount"];
@@ -368,8 +368,14 @@ function todayhumorScriptVar(doc, name) {
   return "";
 }
 
-function todayhumorCommentKey(markup) {
-  return normalizeWhitespace(String(markup || "").replace(/<[^>]+>/g, " ")).substring(0, 220).toLowerCase();
+function todayhumorCommentKey(content) {
+  var text = "";
+  for (var i = 0; i < (content || []).length; i++) {
+    var part = content[i];
+    if (!part) continue;
+    text += " " + (part.value || part.link || "");
+  }
+  return normalizeWhitespace(text).substring(0, 220).toLowerCase();
 }
 
 function todayhumorSeenComments(comments) {
@@ -391,40 +397,62 @@ async function todayhumorFetchMemoComments(doc, postUrl, existingComments) {
   var parentId = todayhumorScriptVar(doc, "parent_id");
   if (!parentTable || !parentId) return [];
 
-  var endpoint = ensureAbsoluteUrl(
-    "/board/ajax_memo_list.php?parent_table=" + encodeURIComponent(parentTable) +
-      "&parent_id=" + encodeURIComponent(parentId) +
-      "&last_memo_no=0&get_all_memo=Y",
-    postUrl
-  );
   var seen = todayhumorSeenComments(existingComments);
+  var seenMemoNos = {};
   var out = [];
+  var lastMemoNo = "0";
+  var maxPages = 20;
 
   try {
-    var response = (await fetchWithLogging(endpoint, buildFetchOptions()));
-    if (!response || !response.ok) return [];
-    var data = response.json ? (await response.json()) : JSON.parse((await response.text()));
-    var memos = data && Array.isArray(data.memos) ? data.memos : [];
-    for (var i = 0; i < memos.length; i++) {
-      var memo = memos[i] || {};
-      if (memo.is_system || memo.is_del || memo.is_nok) continue;
-      var key = todayhumorCommentKey(memo.memo || "");
-      if (!key || seen[key]) continue;
-      seen[key] = true;
-      out.push({
-        id: SITE.siteKey + ":memo:" + out.length,
-        link: postUrl + "#memo-" + (memo.no || out.length),
-        author: normalizeWhitespace(memo.name || ""),
-        avatar: "",
-        date: normalizeWhitespace(memo.date || ""),
-        content: parseMarkupDetails(memo.memo || "", postUrl),
-        likeCount: hideZeroCount(parseCount(memo.ok || "")),
-        dislikeCount: hideZeroCount(parseCount(memo.nok || "")),
-        level: parseInt(String(memo.parent_memo_no || "0"), 10) > 0 ? 1 : 0,
-        menus: [MENU_BROWSER],
-        hotCount: toInt(memo.ok, 0),
-        coldCount: toInt(memo.nok, 0)
-      });
+    for (var pageIdx = 0; pageIdx < maxPages; pageIdx++) {
+      var endpoint = ensureAbsoluteUrl(
+        "/board/ajax_memo_list.php?parent_table=" + encodeURIComponent(parentTable) +
+          "&parent_id=" + encodeURIComponent(parentId) +
+          "&last_memo_no=" + encodeURIComponent(lastMemoNo) +
+          "&get_all_memo=Y",
+        postUrl
+      );
+      var response = (await fetchWithLogging(endpoint, buildFetchOptions()));
+      if (!response || !response.ok) break;
+      var data = response.json ? (await response.json()) : JSON.parse((await response.text()));
+      var memos = data && Array.isArray(data.memos) ? data.memos : [];
+      if (!memos.length) break;
+
+      var nextLastMemoNo = lastMemoNo;
+      var addedMemoNo = false;
+      for (var i = 0; i < memos.length; i++) {
+        var memo = memos[i] || {};
+        var memoNo = memo.no !== undefined && memo.no !== null ? String(memo.no) : "";
+        if (memoNo) {
+          if (seenMemoNos[memoNo]) continue;
+          seenMemoNos[memoNo] = true;
+          addedMemoNo = true;
+          if (parseInt(memoNo, 10) > parseInt(nextLastMemoNo, 10)) nextLastMemoNo = memoNo;
+        }
+        if (memo.is_system || memo.is_del || memo.is_nok) continue;
+        var content = parseMarkupDetails(memo.memo || "", postUrl);
+        var key = todayhumorCommentKey(content);
+        if (!key || seen[key]) continue;
+        seen[key] = true;
+        out.push({
+          id: SITE.siteKey + ":memo:" + out.length,
+          link: postUrl + "#memo-" + (memo.no || out.length),
+          author: normalizeWhitespace(memo.name || ""),
+          avatar: "",
+          date: normalizeWhitespace(memo.date || ""),
+          content: content,
+          likeCount: hideZeroCount(parseCount(memo.ok || "")),
+          dislikeCount: hideZeroCount(parseCount(memo.nok || "")),
+          level: parseInt(String(memo.parent_memo_no || "0"), 10) > 0 ? 1 : 0,
+          menus: [MENU_BROWSER],
+          hotCount: toInt(memo.ok, 0),
+          coldCount: toInt(memo.nok, 0)
+        });
+      }
+
+      var hasMore = data && (data.is_more_memo === true || String(data.is_more_memo || "").toLowerCase() === "true");
+      if (!hasMore || !addedMemoNo || nextLastMemoNo === lastMemoNo) break;
+      lastMemoNo = nextLastMemoNo;
     }
   } catch (e) {
   }
@@ -594,14 +622,14 @@ async function todayhumorFetchMemoComments(doc, postUrl, existingComments) {
       });
     }
   }
-  SITE.fetchPostComments = function (match, url, doc, page, comments) {
+  SITE.fetchPostComments = async function (match, url, doc, page, comments) {
     var out = [];
     var seen = {};
     var existing = Array.isArray(comments) ? comments : [];
     for (var i = 0; i < existing.length; i++) todayhumorMergeComment(out, seen, existing[i]);
     try {
       if (todayhumorPreviousFetchPostComments) {
-        var fetched = todayhumorPreviousFetchPostComments(match, url, doc, page, existing) || [];
+        var fetched = (await todayhumorPreviousFetchPostComments(match, url, doc, page, existing)) || [];
         for (var j = 0; j < fetched.length; j++) todayhumorMergeComment(out, seen, fetched[j]);
       }
     } catch (e) {}

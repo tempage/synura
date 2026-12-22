@@ -517,13 +517,13 @@ createPendingPostRoute = function (url, match) {
   return naverNewsDecoratePostRoute(naverNewsOriginalPendingPostRoute(url, match));
 };
 var naverNewsOriginalPostRoute = routePostWithMatch;
-routePostWithMatch = function (url, urlInfo, match, force) {
-  return naverNewsDecoratePostRoute(naverNewsOriginalPostRoute(url, urlInfo, match, force));
+routePostWithMatch = async function (url, urlInfo, match, force) {
+  return naverNewsDecoratePostRoute((await naverNewsOriginalPostRoute(url, urlInfo, match, force)));
 };
 
 var naverNewsOriginalBoardRoute = routeBoardWithMatch;
-routeBoardWithMatch = function (url, urlInfo, match, force) {
-  var route = naverNewsOriginalBoardRoute(url, urlInfo, match, force);
+routeBoardWithMatch = async function (url, urlInfo, match, force) {
+  var route = (await naverNewsOriginalBoardRoute(url, urlInfo, match, force));
   if (route && route.viewData && route.context) {
     route.viewData.styles.pagination = !!(route.context.pendingItems || []).length;
   }
@@ -545,6 +545,91 @@ updateViewFromRoute = function (viewId, route, snackbar) {
   }
 };
 
+var NAVER_NEWS_COMMENT_PAGE_SIZE = 100;
+var NAVER_NEWS_MAX_COMMENT_PAGES = 20;
+var NAVER_NEWS_MAX_REPLY_PAGES = 5;
+var NAVER_NEWS_MAX_REPLY_THREADS = 200;
+var NAVER_NEWS_REPLY_CONCURRENCY = 8;
+
+function naverNewsParseCboxJson(body) {
+  var trimmed = String(body || "").trim();
+  if (!trimmed) return null;
+  // cbox normally returns _callback(...); also accept plain JSON without eval.
+  var wrapped = trimmed.match(/^[\w$.]+\s*\(\s*([\s\S]*)\s*\)\s*;?\s*$/);
+  var jsonText = wrapped ? wrapped[1] : trimmed;
+  var data = JSON.parse(jsonText);
+  if (!data || data.success === false || !data.result || !Array.isArray(data.result.commentList)) return null;
+  return data.result;
+}
+
+function naverNewsCommentModel(c, postUrl, index, isReply) {
+  var author = c.userName || c.maskedUserId || "익명";
+  var dateStr = naverNewsDisplayDate(c.modTime || c.regTime);
+  var sympathy = parseInt(String(c.sympathyCount || 0), 10) || 0;
+  var antipathy = parseInt(String(c.antipathyCount || 0), 10) || 0;
+  return {
+    id: "naver_news:cmt:" + (c.commentNo || index),
+    link: postUrl + "#c_" + (c.commentNo || index),
+    author: author,
+    avatar: c.userProfileImage || "",
+    date: dateStr,
+    content: [{ type: "text", value: c.contents }],
+    likeCount: sympathy > 0 ? String(sympathy) : "",
+    dislikeCount: antipathy > 0 ? String(antipathy) : "",
+    level: isReply ? 1 : 0,
+    hotCount: sympathy,
+    coldCount: antipathy
+  };
+}
+
+function naverNewsIsVisibleComment(c) {
+  return !!(c && typeof c.contents === "string" && c.contents.trim() && c.visible !== false &&
+    c.deleted !== true && c.blind !== true && c.hiddenByCleanbot !== true &&
+    c.hiddenByKeyword !== true && c.userBlocked !== true);
+}
+
+async function naverNewsFetchCboxPages(baseUrl, headers, maxPages, parentCommentNo) {
+  var items = [];
+  var seen = {};
+  var nextCursor = "";
+  for (var page = 1; page <= maxPages; page++) {
+    var url = baseUrl +
+      (parentCommentNo ? ("&parentCommentNo=" + encodeURIComponent(parentCommentNo)) : "") +
+      "&pageSize=" + NAVER_NEWS_COMMENT_PAGE_SIZE +
+      "&page=" + page +
+      "&sort=favorite&pageType=more";
+    if (page > 1 && nextCursor) {
+      url += "&moreParam.direction=next&moreParam.next=" + encodeURIComponent(nextCursor);
+    }
+    var res = (await fetch(url, { headers: headers }));
+    if (!res || res.status !== 200) break;
+    var result = null;
+    try {
+      result = naverNewsParseCboxJson((await res.text()));
+    } catch (e) {
+      break;
+    }
+    if (!result) break;
+    var list = result.commentList;
+    if (!list.length) break;
+    var added = 0;
+    for (var i = 0; i < list.length; i++) {
+      var c = list[i];
+      var key = c && c.commentNo ? String(c.commentNo) : "";
+      if (key && seen[key]) continue;
+      if (key) seen[key] = true;
+      items.push(c);
+      added++;
+    }
+    var morePage = result.morePage || {};
+    var pageModel = result.pageModel || {};
+    var next = morePage.next ? String(morePage.next) : "";
+    if (!added || !next || next === nextCursor || (pageModel.totalPages > 0 && page >= pageModel.totalPages)) break;
+    nextCursor = next;
+  }
+  return items;
+}
+
 SITE.parseComments = async function (doc, postUrl) {
   try {
     var match = postUrl ? postUrl.match(/article\/(\d+)\/(\d+)/) : null;
@@ -557,59 +642,63 @@ SITE.parseComments = async function (doc, postUrl) {
 
     var oid = match[1];
     var aid = match[2];
-    var commentApiUrl = "https://apis.naver.com/commentBox/cbox/web_neo_list_jsonp.json" +
+    var baseCommentApiUrl = "https://apis.naver.com/commentBox/cbox/web_neo_list_jsonp.json" +
       "?ticket=news&templateId=default_society&pool=cbox5&lang=ko&country=KR" +
-      "&objectId=news" + oid + "%2C" + aid +
-      "&pageSize=30&page=1&sort=favorite";
+      "&objectId=news" + oid + "%2C" + aid;
+    var headers = {
+      "Referer": naverNewsArticleUrl(postUrl, doc) || "https://n.news.naver.com/",
+      "User-Agent": "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Mobile Safari/537.36"
+    };
 
-    var res = (await fetch(commentApiUrl, {
-      headers: {
-        "Referer": naverNewsArticleUrl(postUrl, doc) || "https://n.news.naver.com/",
-        "User-Agent": "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Mobile Safari/537.36"
-      }
-    }));
-
-    if (!res || res.status !== 200) return [];
-    var body = (await res.text()).trim();
-    if (!body) return [];
-
-    // cbox normally returns _callback(...); also accept plain JSON without eval.
-    var wrapped = body.match(/^[\w$.]+\s*\(\s*([\s\S]*)\s*\)\s*;?\s*$/);
-    var jsonText = wrapped ? wrapped[1] : body;
-    var data = JSON.parse(jsonText);
-    if (!data || data.success === false || !data.result || !Array.isArray(data.result.commentList)) return [];
-
-    var commentList = data.result.commentList;
-    var out = [];
+    var topComments = (await naverNewsFetchCboxPages(baseCommentApiUrl, headers, NAVER_NEWS_MAX_COMMENT_PAGES, ""));
+    var visibleParents = [];
+    var replyTargets = [];
     var seen = {};
-    for (var i = 0; i < commentList.length; i++) {
-      var c = commentList[i];
-      if (!c || typeof c.contents !== "string" || !c.contents.trim() || c.visible === false ||
-          c.deleted === true || c.blind === true || c.hiddenByCleanbot === true ||
-          c.hiddenByKeyword === true || c.userBlocked === true) continue;
-      if (c.commentNo && seen[c.commentNo]) continue;
-      if (c.commentNo) seen[c.commentNo] = true;
+    for (var i = 0; i < topComments.length; i++) {
+      var c = topComments[i];
+      if (!naverNewsIsVisibleComment(c)) continue;
+      var cNo = c.commentNo ? String(c.commentNo) : "";
+      if (cNo && seen[cNo]) continue;
+      if (cNo) seen[cNo] = true;
+      visibleParents.push(c);
+      var replyCount = Math.max(
+        parseInt(String(c.replyCount || 0), 10) || 0,
+        parseInt(String(c.replyAllCount || 0), 10) || 0
+      );
+      if (cNo && replyCount > 0 && replyTargets.length < NAVER_NEWS_MAX_REPLY_THREADS) {
+        replyTargets.push(cNo);
+      }
+    }
 
-      var author = c.userName || c.maskedUserId || "익명";
-      var dateStr = naverNewsDisplayDate(c.modTime || c.regTime);
-      var isReply = !!(c.parentCommentNo && String(c.parentCommentNo) !== "0" &&
-        String(c.parentCommentNo) !== String(c.commentNo));
-      var sympathy = parseInt(String(c.sympathyCount || 0), 10) || 0;
-      var antipathy = parseInt(String(c.antipathyCount || 0), 10) || 0;
+    var repliesByParent = {};
+    for (var b = 0; b < replyTargets.length; b += NAVER_NEWS_REPLY_CONCURRENCY) {
+      var batch = replyTargets.slice(b, b + NAVER_NEWS_REPLY_CONCURRENCY);
+      var batchResults = (await Promise.all(batch.map(function (parentNo) {
+        return naverNewsFetchCboxPages(baseCommentApiUrl, headers, NAVER_NEWS_MAX_REPLY_PAGES, parentNo).catch(function () {
+          return [];
+        });
+      })));
+      for (var k = 0; k < batch.length; k++) {
+        repliesByParent[batch[k]] = batchResults[k];
+      }
+    }
 
-      out.push({
-        id: "naver_news:cmt:" + (c.commentNo || i),
-        link: postUrl + "#c_" + (c.commentNo || i),
-        author: author,
-        avatar: c.userProfileImage || "",
-        date: dateStr,
-        content: [{ type: "text", value: c.contents }],
-        likeCount: sympathy > 0 ? String(sympathy) : "",
-        dislikeCount: antipathy > 0 ? String(antipathy) : "",
-        level: isReply ? 1 : 0,
-        hotCount: sympathy,
-        coldCount: antipathy
-      });
+    var out = [];
+    for (var p = 0; p < visibleParents.length; p++) {
+      var parent = visibleParents[p];
+      var parentNo = parent.commentNo ? String(parent.commentNo) : "";
+      var isParentReply = !!(parent.parentCommentNo && String(parent.parentCommentNo) !== "0" &&
+        String(parent.parentCommentNo) !== parentNo);
+      out.push(naverNewsCommentModel(parent, postUrl, out.length, isParentReply));
+      var replies = parentNo ? (repliesByParent[parentNo] || []) : [];
+      for (var r = 0; r < replies.length; r++) {
+        var reply = replies[r];
+        if (!naverNewsIsVisibleComment(reply)) continue;
+        var replyNo = reply.commentNo ? String(reply.commentNo) : "";
+        if (replyNo && seen[replyNo]) continue;
+        if (replyNo) seen[replyNo] = true;
+        out.push(naverNewsCommentModel(reply, postUrl, out.length, true));
+      }
     }
     return out;
   } catch (e) {
@@ -754,7 +843,7 @@ var SYNURA = {
   name: "naver_news",
   author: "Synura Team",
   description: "news.naver.com",
-  version: 0.2,
+  version: 0.3,
   api: 0,
   license: "Apache-2.0",
   locale: "ko_KR",
